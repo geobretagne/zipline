@@ -1,0 +1,4 @@
+requests
+python-dotenv
+ruamel.yaml
+keyring

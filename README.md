@@ -1,93 +1,135 @@
-# zipline
+# zipline — copie de dashboards Superset d'une instance à une autre
 
+Exporte un ou plusieurs dashboards (ou graphiques, ou datasets) d'une instance Superset source,
+les adapte à l'instance cible, puis les importe sur la cible.
 
+---
 
-## Getting started
+## Fonctionnement
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+1. **Connexion** aux deux instances, chacune avec son propre mode d'authentification.
+2. **Export** depuis la source : le dashboard est retrouvé par son titre, son slug ou son identifiant.
+3. **Transformation du zip**, en mémoire :
+   - chaque base de données de la source est remplacée par la base d'arrivée sur la cible
+     (retrouvée par son nom, puis par son UUID) ; la connexion existante de la cible est conservée telle quelle ;
+   - schémas renommés si besoin ;
+   - références d'identifiants propres à la source retirées des graphiques ;
+   - dashboards importés en brouillon (sauf `--publier`).
+4. **Import** sur la cible, en trois temps : datasets, puis graphiques, puis dashboards, avec écrasement
+   des éléments de même UUID.
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+Aucun mot de passe n'est écrit dans un fichier : ils sont demandés au premier lancement puis enregistrés
+dans le coffre de Windows (Gestionnaire d'identification). Les sessions ouvertes sur les instances ne
+durent que le temps du lancement.
 
-## Add your files
+---
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+## Mise en place
 
+### 1. Dépendances
+
+```powershell
+& "C:\chemin\vers\python.exe" -m pip install -r requirements.txt
 ```
-cd existing_repo
-git remote add origin https://gitlab-forge.din.developpement-durable.gouv.fr/adrien.gout/zipline.git
-git branch -M main
-git push -uf origin main
+
+Sur le réseau DREAL, ajouter `--proxy http://<hôte>:<port>`.
+
+### 2. Fichier `.env`
+
+À placer dans le dossier du script. Ne pas le versionner.
+
+```ini
+# ===== Source (export) =====
+SOURCE_URL=https://geobretagne.fr/superset
+SOURCE_AUTH=basic
+SOURCE_LOGIN=identifiant_source
+SOURCE_HEADERS='{"X-Server-Select": "beta"}'
+
+# ===== Cible (import) =====
+CIBLE_URL=https://superset.dataregion.fr
+CIBLE_AUTH=keycloak
+CIBLE_LOGIN=identifiant_cible
+
+# ===== Quoi copier, et vers quelle base =====
+DASHBOARD=Titre du dashboard
+BASE_CIBLE=databretagne_clea
 ```
 
-## Integrate with your tools
+### 3. Premier lancement
 
-* [Set up project integrations](https://gitlab-forge.din.developpement-durable.gouv.fr/adrien.gout/zipline/-/settings/integrations)
+```powershell
+python zipline.py
+```
 
-## Collaborate with your team
+Les mots de passe de la source et de la cible sont demandés (avec confirmation), puis enregistrés.
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+---
 
-## Test and Deploy
+## Modes d'authentification
 
-Use the built-in continuous integration in GitLab.
+À choisir par instance avec `<PRÉFIXE>_AUTH`. Pour savoir lequel utiliser, ouvrir l'instance dans un
+navigateur en navigation privée :
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+| Ce qui s'affiche | Mode |
+|---|---|
+| Petite fenêtre du navigateur demandant identifiant et mot de passe | `basic` |
+| Redirection vers une page de connexion externe (`/realms/` dans l'adresse) | `keycloak` |
+| Page de connexion de Superset (`/login/`) | `db` |
+| Aucun ne fonctionne (double authentification…) | `cookie` : valeur du cookie `session` copiée depuis le navigateur connecté (F12 → Application → Cookies) |
 
-***
+---
 
-# Editing this README
+## Options
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+### Ligne de commande
 
-## Suggestions for a good README
+| Option | Effet |
+|---|---|
+| *(aucun argument)* | Copie le ou les dashboards de `DASHBOARD` |
+| `zipline.py 58 "Titre" mon-slug` | Copie les éléments indiqués (prioritaire sur `DASHBOARD`) |
+| `--type chart` / `--type dataset` | Copie des graphiques ou des datasets au lieu de dashboards (éléments à donner en argument) |
+| `--source X` / `--cible Y` | Utilise les variables `X_…` / `Y_…` du `.env` (défaut : `SOURCE`, `CIBLE`) |
+| `--publier` | Publie les dashboards importés (défaut : brouillon) |
+| `--zip-seul` | Écrit le zip transformé dans le dossier courant, sans rien importer |
+| `--oublier` | Supprime les mots de passe enregistrés de la source et de la cible, puis les redemande |
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+### Variables du `.env`
 
-## Name
-Choose a self-explaining name for your project.
+| Variable | Rôle |
+|---|---|
+| `<PRÉFIXE>_URL` | Adresse de l'instance (obligatoire) |
+| `<PRÉFIXE>_AUTH` | `basic`, `keycloak`, `db` ou `cookie` (défaut : `basic`) |
+| `<PRÉFIXE>_LOGIN` | Identifiant (inutile en mode `cookie`) |
+| `<PRÉFIXE>_HEADERS` | En-têtes HTTP en plus, en JSON entre apostrophes (facultatif) |
+| `DASHBOARD` | Dashboard(s) copié(s) sans argument : titre, slug ou id ; plusieurs séparés par `;` |
+| `BASE_CIBLE` | Nom de la base d'arrivée sur la cible ; toutes les bases de l'export y sont rattachées |
+| `CORRESPONDANCE_BASES` | `'{"base source": "base cible"}'` : si l'export utilise plusieurs bases (prioritaire sur `BASE_CIBLE`) |
+| `CORRESPONDANCE_SCHEMAS` | `'{"schéma source": "schéma cible"}'` : si les schémas ont un autre nom sur la cible |
+| `URI_BASES` | `'{"base cible": "postgresql+psycopg2://utilisateur@hôte:5432/base"}'` : base absente de la cible, à créer ; son mot de passe est demandé puis enregistré |
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+---
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+## Utilisation sur un autre poste
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+Rien n'est propre à un poste : aucun chemin en dur, `.env` cherché à partir du dossier du script,
+mots de passe dans le coffre du poste. Sur un autre poste, il faut :
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+1. **Python 3** et les dépendances (`pip install -r requirements.txt`, avec le proxy sur le réseau DREAL) ;
+2. **le `.env`** copié à côté de `zipline.py`, avec **le login de la personne** dans `SOURCE_LOGIN` et
+   `CIBLE_LOGIN` (il ne contient aucun mot de passe) ;
+3. **un accès réseau aux deux instances** (sur un poste DREAL, au besoin `HTTPS_PROXY`) ;
+4. **des droits sur les deux instances** : export sur la source, import sur la cible, avec le compte de la personne.
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+Les mots de passe sont enregistrés dans le coffre de **la session Windows** de chaque utilisateur :
+chacun les saisit une fois au premier lancement, ils ne passent pas d'un poste ou d'un utilisateur à l'autre.
+Le script fonctionne aussi sous macOS et Linux (Trousseau ou coffre du bureau) ; sur un serveur Linux sans
+interface graphique, `keyring` peut ne trouver aucun coffre.
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+---
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+## À savoir
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+- La base d'arrivée doit exister sur la cible (sauf `URI_BASES`) ; seul son **nom** est nécessaire, pas ses identifiants de connexion.
+- Un mot de passe refusé est retiré du coffre et redemandé au lancement suivant.
+- L'import écrase les datasets, graphiques et dashboards de même UUID déjà présents sur la cible.
+- Les noms de schéma écrits dans le SQL des datasets virtuels ne sont pas modifiés par `CORRESPONDANCE_SCHEMAS`.
