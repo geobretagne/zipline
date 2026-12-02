@@ -1,4 +1,4 @@
-# zipline — copie de dashboards Superset d'une instance à une autre
+# zipline - copie de dashboards Superset d'une instance à une autre
 
 Exporte un ou plusieurs dashboards (ou graphiques, ou datasets) d'une instance Superset source,
 les adapte à l'instance cible, puis les importe sur la cible.
