@@ -10,8 +10,12 @@ Tout se règle dans le .env (voir .env.exemple) :
   1. connexion aux deux instances ;
   2. export du dashboard depuis la source (zip Superset) ;
   3. transformation du zip, en mémoire : la base de la source est remplacée par celle de la cible
-     (même nom par défaut, ou CIBLE_BASE), dashboard importé en brouillon ;
-  4. import sur la cible en trois temps (datasets, graphiques, dashboard), avec écrasement.
+     (même nom par défaut, ou CIBLE_BASE), dashboard importé en brouillon ; les graphiques liés au
+     dashboard mais absents de sa mise en page (ajoutés par Superset à l'export) sont retirés ;
+  4. import sur la cible en trois temps (datasets, graphiques, dashboard), avec écrasement ;
+  5. vérification sur la cible : présence de chaque graphique dans le dashboard importé et
+     exécution de sa requête (API /api/v1/chart/data). En cas d'erreur, l'import reste en place,
+     les erreurs sont listées et le script se termine avec le code 1.
 
 Aucun mot de passe dans le .env : ils sont demandés au premier lancement puis enregistrés dans le
 coffre du système (Gestionnaire d'identification de Windows, via keyring). Un mot de passe refusé
@@ -34,6 +38,7 @@ import json
 import os
 import re
 import zipfile
+from collections import Counter
 from urllib.parse import urlparse
 
 import keyring
@@ -215,6 +220,11 @@ class Superset:
             r = self.s.get(f"{self.url}/api/v1/me/")
         if r.status_code == 404:
             return   # route absente sur les anciennes versions : utilisateur non vérifié
+        if r.status_code == 401 and self.mode == "db":
+            # Superset 4.0.x : /api/v1/me/ ignore le jeton JWT (pas de @protect).
+            # Le compte a déjà été validé par /api/v1/security/login.
+            print(f"  Connecté en tant que : {self.identifiant} (jeton JWT)")
+            return
         if r.status_code == 401 and self.mode in ("basic", "cookie"):
             self._refuse(f"Superset ({self.hote}) ne reconnaît pas l'utilisateur.")
         if r.status_code != 200:
@@ -228,12 +238,16 @@ class Superset:
         return verifier(self.s.get(f"{self.url}{chemin}", **kwargs), action)
 
     def post(self, chemin, action, **kwargs):
+        return verifier(self.post_brut(chemin, **kwargs), action)
+
+    def post_brut(self, chemin, **kwargs):
+        """POST sans arrêt en cas d'erreur : la réponse est renvoyée telle quelle."""
         if not self._csrf:
             # Jeton CSRF obligatoire pour les POST avec une session
             r = self.get("/api/v1/security/csrf_token/", "Récupération du jeton CSRF")
             self.s.headers["X-CSRFToken"] = r.json()["result"]
             self._csrf = True
-        return verifier(self.s.post(f"{self.url}{chemin}", **kwargs), action)
+        return self.s.post(f"{self.url}{chemin}", **kwargs)
 
     def chercher(self, route, colonne, valeur):
         """Éléments dont la colonne vaut exactement « valeur » : [{"id": ..., colonne: ...}]."""
@@ -246,13 +260,14 @@ class Superset:
 # Étapes
 # ---------------------------------------------------------------------------
 
-def id_dashboard(source, titre):
-    """Identifiant du dashboard nommé « titre » sur la source."""
-    trouves = source.chercher("dashboard", "dashboard_title", titre)
+def id_dashboard(instance, titre, cote="source"):
+    """Identifiant du dashboard nommé « titre » sur l'instance (« source » ou « cible »)."""
+    trouves = instance.chercher("dashboard", "dashboard_title", titre)
     if not trouves:
-        raise SystemExit(f"Dashboard « {titre} » introuvable sur la source (vérifier DASHBOARD dans le .env).")
+        conseil = "vérifier DASHBOARD dans le .env" if cote == "source" else "import non retrouvé"
+        raise SystemExit(f"Dashboard « {titre} » introuvable sur la {cote} ({conseil}).")
     if len(trouves) > 1:
-        raise SystemExit(f"Plusieurs dashboards s'appellent « {titre} » sur la source "
+        raise SystemExit(f"Plusieurs dashboards s'appellent « {titre} » sur la {cote} "
                          f"(id {', '.join(str(t['id']) for t in trouves)}) : les renommer pour les distinguer.")
     return trouves[0]["id"]
 
@@ -282,10 +297,61 @@ def dossier(nom):
     return morceaux[1] if len(morceaux) > 2 else ""
 
 
-def transformer(fichiers, cible, yaml):
+def graphiques_hors_mise_en_page(source, id_dash, fichiers, yaml):
+    """Graphiques de l'export absents de la mise en page réelle du dashboard source.
+
+    Superset exporte tous les graphiques liés au dashboard, y compris ceux qui ne sont plus placés
+    dans sa mise en page, et les ajoute alors dans une nouvelle ligne en bas du dashboard.
+    Renvoie {uuid: (chemin dans le zip, nom du graphique)}.
+    """
+    position = source.get(f"/api/v1/dashboard/{id_dash}", "Lecture du dashboard source"
+                          ).json()["result"].get("position_json")
+    if not position:
+        return {}   # pas de mise en page enregistrée : rien à comparer
+    elements = [v for v in json.loads(position).values()
+                if isinstance(v, dict) and v.get("type") == "CHART"]
+    ids_places = {e.get("meta", {}).get("chartId") for e in elements}
+    uuids_places = {e.get("meta", {}).get("uuid") for e in elements} - {None}
+
+    hors = {}
+    for nom, contenu in fichiers.items():
+        if dossier(nom) != "charts" or not nom.endswith((".yaml", ".yml")):
+            continue
+        data = charger_yaml(yaml, contenu)
+        m = re.search(r"_(\d+)\.ya?ml$", nom)   # id de la source dans le nom du fichier exporté
+        if data["uuid"] in uuids_places or (m and int(m.group(1)) in ids_places):
+            continue
+        if not m and not uuids_places:
+            continue   # impossible de trancher : graphique conservé
+        hors[data["uuid"]] = (nom, data["slice_name"])
+    return hors
+
+
+def retirer_de_la_mise_en_page(position, uuids):
+    """Retire de la mise en page les graphiques donnés, puis les lignes et colonnes ainsi vidées."""
+    vides_avant = {k for k, v in position.items()
+                   if isinstance(v, dict) and v.get("type") in ("ROW", "COLUMN") and not v.get("children")}
+    a_retirer = {k for k, v in position.items()
+                 if isinstance(v, dict) and v.get("type") == "CHART"
+                 and v.get("meta", {}).get("uuid") in uuids}
+    while a_retirer:
+        for k in a_retirer:
+            del position[k]
+        for v in position.values():
+            if isinstance(v, dict) and isinstance(v.get("children"), list):
+                v["children"][:] = [c for c in v["children"] if c not in a_retirer]
+        a_retirer = {k for k, v in position.items()
+                     if isinstance(v, dict) and v.get("type") in ("ROW", "COLUMN")
+                     and not v.get("children") and k not in vides_avant}
+
+
+def transformer(fichiers, cible, yaml, hors_mise_en_page=None):
     """fichiers : {chemin dans le zip: octets}. Renvoie le même dictionnaire transformé."""
     base_cible = os.getenv("CIBLE_BASE", "").strip()
+    hors_mise_en_page = hors_mise_en_page or {}
     resultat = dict(fichiers)
+    for nom, _ in hors_mise_en_page.values():
+        del resultat[nom]
     uuids = {}   # uuid de la base source -> uuid de la base cible
 
     # 1. Base : remplacée par celle de la cible (CIBLE_BASE, sinon même nom)
@@ -311,6 +377,8 @@ def transformer(fichiers, cible, yaml):
         type_dossier = dossier(nom)
         if type_dossier not in ("datasets", "charts", "dashboards") or not nom.endswith((".yaml", ".yml")):
             continue
+        if nom not in resultat:
+            continue   # graphique hors mise en page, retiré
         data = charger_yaml(yaml, contenu)
         if type_dossier == "datasets":
             data["database_uuid"] = uuids.get(data["database_uuid"], data["database_uuid"])
@@ -321,6 +389,8 @@ def transformer(fichiers, cible, yaml):
             data["query_context"] = None
         else:
             data["published"] = False
+            if hors_mise_en_page and isinstance(data.get("position"), dict):
+                retirer_de_la_mise_en_page(data["position"], set(hors_mise_en_page))
         resultat[nom] = ecrire_yaml(yaml, data)
 
     return resultat
@@ -339,6 +409,68 @@ def construire_zip(fichiers, type_metadata, yaml):
     return buffer.getvalue()
 
 
+def message_erreur(r):
+    """Erreur renvoyée par /api/v1/chart/data, ou None si la requête a abouti."""
+    try:
+        data = r.json()
+    except ValueError:
+        return None if r.ok else f"{r.status_code} {r.text[:300]}"
+    if r.ok:
+        erreurs = [str(res["error"]) for res in data.get("result", [])
+                   if isinstance(res, dict) and res.get("error")]
+        return "; ".join(erreurs) or None
+    if data.get("errors"):
+        return "; ".join(str(e.get("message", e)) for e in data["errors"])
+    return f"{r.status_code} {str(data.get('message', data))[:500]}"
+
+
+def verifier_import(cible, titre, originaux, yaml):
+    """Contrôle du dashboard importé. Renvoie (erreurs, non_verifies, nombre de graphiques)."""
+    # Graphiques attendus, d'après l'export de la source : nom -> requêtes enregistrées
+    attendus = {}
+    for nom, contenu in originaux.items():
+        if dossier(nom) == "charts" and nom.endswith((".yaml", ".yml")):
+            data = charger_yaml(yaml, contenu)
+            attendus.setdefault(data["slice_name"], []).append(data.get("query_context"))
+
+    id_dash = id_dashboard(cible, titre, "cible")
+    graphiques = cible.get(f"/api/v1/dashboard/{id_dash}/charts",
+                           "Liste des graphiques du dashboard importé").json()["result"]
+    erreurs, non_verifies = [], []
+
+    # 1. Présence de chaque graphique
+    presents = Counter(g["slice_name"] for g in graphiques)
+    for nom_g, requetes in attendus.items():
+        manquants = len(requetes) - presents[nom_g]
+        if manquants > 0:
+            erreurs.append(f"« {nom_g} » : absent du dashboard importé"
+                           + (f" ({manquants} exemplaire(s))" if len(requetes) > 1 else ""))
+
+    # 2. Exécution de la requête de chaque graphique, sur le dataset de la cible
+    for g in graphiques:
+        nom_g = g["slice_name"]
+        requetes = attendus.get(nom_g) or []
+        qc_texte = requetes.pop(0) if requetes else None
+        form_data = g.get("form_data") or {}
+        if not qc_texte or "__" not in str(form_data.get("datasource", "")):
+            non_verifies.append(nom_g)
+            continue
+        qc = json.loads(qc_texte) if isinstance(qc_texte, str) else dict(qc_texte)
+        id_ds, type_ds = str(form_data["datasource"]).split("__", 1)
+        qc["datasource"] = {"id": int(id_ds), "type": type_ds}
+        if isinstance(qc.get("form_data"), dict):
+            qc["form_data"]["datasource"] = form_data["datasource"]
+            qc["form_data"]["slice_id"] = g["id"]
+        qc["result_format"] = "json"
+        qc["result_type"] = "full"
+        r = cible.post_brut("/api/v1/chart/data", json=qc)
+        erreur = message_erreur(r)
+        if erreur:
+            erreurs.append(f"« {nom_g} » (id {g['id']}) : {erreur}")
+
+    return erreurs, non_verifies, len(graphiques)
+
+
 # ---------------------------------------------------------------------------
 # Programme principal
 # ---------------------------------------------------------------------------
@@ -355,10 +487,17 @@ def main():
     with zipfile.ZipFile(io.BytesIO(r.content)) as z:
         fichiers = {n: z.read(n) for n in z.namelist() if not n.endswith("/")}
     racine = next(iter(fichiers)).split("/")[0]
+    hors = graphiques_hors_mise_en_page(source, id_dash, fichiers, yaml)
+    if hors:
+        print(f"{len(hors)} graphique(s) lié(s) au dashboard mais absent(s) de sa mise en page, non importé(s) :")
+        for _, nom_g in hors.values():
+            print(f"  - {nom_g}")
 
     # 2. Transformation (la cible est interrogée pour retrouver la base)
     cible = Superset("CIBLE")
-    fichiers = transformer(fichiers, cible, yaml)
+    fichiers_source = fichiers
+    fichiers = transformer(fichiers, cible, yaml, hors)
+    originaux = {n: c for n, c in fichiers_source.items() if n in fichiers}
 
     # 3. Import en trois temps : datasets, graphiques, dashboard
     for route, type_metadata in ETAPES_IMPORT:
@@ -367,7 +506,21 @@ def main():
                    files={"formData": (f"{racine}.zip", construire_zip(fichiers, type_metadata, yaml),
                                        "application/zip")},
                    data={"overwrite": "true"})
-    print("Terminé.")
+
+    # 4. Vérification sur la cible
+    print("Vérification de l'import...")
+    erreurs, non_verifies, nombre = verifier_import(cible, titre, originaux, yaml)
+    if non_verifies:
+        print(f"[ATTENTION] {len(non_verifies)} graphique(s) non vérifié(s) (aucune requête enregistrée "
+              "dans l'export : ouvrir puis enregistrer le graphique sur la source pour en créer une) :")
+        for nom_g in non_verifies:
+            print(f"  - {nom_g}")
+    if erreurs:
+        print(f"[ERREUR] Import effectué, mais {len(erreurs)} erreur(s) sur la cible :")
+        for e in erreurs:
+            print(f"  - {e}")
+        raise SystemExit(1)
+    print(f"Terminé : {nombre} graphique(s) importé(s), aucune erreur détectée.")
 
 
 if __name__ == "__main__":
